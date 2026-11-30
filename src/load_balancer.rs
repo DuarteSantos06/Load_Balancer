@@ -3,13 +3,13 @@ use std::io::{copy};
 use std::thread;
 use std::net::Shutdown;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicUsize,Ordering};
+use std::sync::atomic::{ AtomicUsize,Ordering};
 use std::sync::Arc;
 
 
 struct Backend {
     addr: SocketAddr,
-    healthy: AtomicBool,
+    // healthy: AtomicBool, this will be used to implement health_checks to backends
     active_conns: AtomicUsize,
 }
 
@@ -18,20 +18,44 @@ impl Backend {
     fn new(addr: &str) -> Self {
         Backend {
             addr: addr.parse().expect("invalid backend address"),
-            healthy: AtomicBool::new(true),
+            //healthy: AtomicBool::new(true),
             active_conns: AtomicUsize::new(0),
         }
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Algorithm {
+    RoundRobin,
+    LeastConnections,
+}
+
+/// Reads `--algo rb|lc` from the command line. Defaults to least connections.
+fn parse_algorithm() -> Algorithm {
+    let args: Vec<String> = std::env::args().collect();
+    let value = match args.iter().position(|a| a == "--algo") {
+        Some(i) => args.get(i + 1).map(String::as_str),
+        None => return Algorithm::LeastConnections,
+    };
+    match value {
+        Some("rb") => Algorithm::RoundRobin,
+        Some("lc") => Algorithm::LeastConnections,
+        other => {
+            eprintln!("invalid value for --algo: {:?} (use rb or lc)", other.unwrap_or(""));
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() -> std::io::Result<()>{
+    let algorithm = parse_algorithm();
     let backends: Arc<Vec<Backend>> = Arc::new(vec![
         Backend::new("127.0.0.1:9001"),
         Backend::new("127.0.0.1:9002"),
         Backend::new("127.0.0.1:9003"),
     ]);
     let socket = TcpListener::bind("0.0.0.0:8080")?;
-    println!("a escutar em {}", socket.local_addr()?);
+    println!("listening on {} (algorithm: {:?})", socket.local_addr()?, algorithm);
     let mut index=0;
     for client in socket.incoming() {
         let client = match client {
@@ -42,7 +66,10 @@ fn main() -> std::io::Result<()>{
             Ok(p) => p,
             Err(e) => { eprintln!("peer_addr failed: {e}"); continue; }
         };
-        index = get_index(index,&backends);
+        index = match algorithm {
+            Algorithm::RoundRobin => get_index_round_robin(index, backends.len()),
+            Algorithm::LeastConnections => get_index_least_connections(&backends),
+        };
         backends[index].active_conns.fetch_add(1, Ordering::Relaxed);
         let backends = Arc::clone(&backends);
         thread::spawn(move || {
@@ -108,7 +135,7 @@ fn is_disconnect(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe)
 }
 
-fn get_index(prev_index: usize,backends: &Arc<Vec<Backend>> ) -> usize {
+fn get_index_least_connections(backends: &Arc<Vec<Backend>> ) -> usize {
     let mut index = 0;
     let mut min_conns = usize::MAX;
 
@@ -123,7 +150,7 @@ fn get_index(prev_index: usize,backends: &Arc<Vec<Backend>> ) -> usize {
     return index
 }
 
-fn _get_index_round_robin(prev_index: usize,n_backends: usize) -> usize {
+fn get_index_round_robin(prev_index: usize,n_backends: usize) -> usize {
     if prev_index < n_backends-1 { return prev_index+1 } else {return  0 };
 }
 

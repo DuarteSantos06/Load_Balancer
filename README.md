@@ -4,41 +4,67 @@ A load balancer in Rust, built step by step, from a simple proxy up to a layer 7
 
 ## Current state
 
-Minimal layer 4 proxy using only the standard library:
+Layer 4 proxy using only the standard library:
 
 - accepts connections on `0.0.0.0:8080`
-- forwards each request to **a single hardcoded backend** (`127.0.0.1:9001`)
-- relays the backend's response back to the client
-- handles **one client at a time**
+- forwards each connection to one of **three hardcoded backends** (`127.0.0.1:9001`, `:9002`, `:9003`)
+- picks the backend with **round robin** or **least connections**, chosen at startup with `--algo`
+- one thread per client, copying both directions concurrently
 
 ```
-client ──▶ load_balancer :8080 ──▶ backend :9001
-client ◀── load_balancer :8080 ◀── backend :9001
+                               ┌──▶ backend :9001
+client ──▶ load_balancer :8080 ├──▶ backend :9002
+                               └──▶ backend :9003
 ```
 
 ## Running
 
-In three terminals:
+Start the three backends, each in its own terminal (or in the background):
 
 ```sh
-# 1. test backend
 python3 -m http.server 9001
+python3 -m http.server 9002
+python3 -m http.server 9003
+```
 
-# 2. load balancer
-cargo run
+Start the load balancer, choosing the algorithm with `--algo`:
 
-# 3. client
+```sh
+cargo run -- --algo rb   # round robin
+cargo run -- --algo lc   # least connections
+cargo run                # no flag: least connections
+```
+
+The `--` separates cargo's arguments from the program's. Any other value for `--algo` prints an error and exits with code 1.
+
+Then send requests:
+
+```sh
 curl -v localhost:8080
 ```
 
-`curl` should print the directory listing served by Python, and the Python log should show the request coming from the load balancer.
+`curl` should print the directory listing served by Python. The load balancer logs which backend handled each connection, e.g. `[down] 127.0.0.1:9002 → 127.0.0.1:54321: 1234 bytes`.
+
+## Testing
+
+```sh
+./scripts/test.sh
+```
+
+The script builds the project, starts three test backends and the load balancer (with `--algo lc`), runs the scenarios below and cleans everything up at the end. Ports 8080 and 9001–9003 must be free.
+
+1. A simple request goes through the LB.
+2. 6 slow requests in parallel are spread 2 per backend.
+3. Least connections: with 2 backends busy on long requests, fast requests all go to the free one.
+4. Load: 200 requests, 20 in parallel, all return `200 OK`.
+
+It exits with code 0 if every test passes and 1 otherwise.
 
 ## Known limitations
 
-- One client at a time: others wait in the queue.
-- The request is read with a single 4096-byte `read`, so larger requests get truncated.
 - Relaying the response only finishes when the backend closes the connection. This works with Python's `http.server`, but blocks with backends that keep connections alive.
-- The backend address is hardcoded.
+- The backend list is hardcoded.
+- No health checks: if a backend is down, requests sent to it fail.
 
 ## Roadmap
 
