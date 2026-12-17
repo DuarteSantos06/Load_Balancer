@@ -5,6 +5,7 @@ use std::net::Shutdown;
 use std::io;
 use std::sync::atomic::{ AtomicUsize,Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 
 struct Backend {
@@ -50,7 +51,7 @@ fn parse_algorithm() -> Algorithm {
 fn main() -> std::io::Result<()>{
     let algorithm = parse_algorithm();
     let backends: Arc<Vec<Backend>> = Arc::new(vec![
-        Backend::new("127.0.0.1:9001"),
+        Backend::new("10.255.255.1:9003"),
         Backend::new("127.0.0.1:9002"),
         Backend::new("127.0.0.1:9003"),
     ]);
@@ -83,10 +84,14 @@ fn main() -> std::io::Result<()>{
 }
 
 fn handle(client: TcpStream,backend:&Backend) -> io::Result<()> {
-    let backend_fd = TcpStream::connect(backend.addr).map_err(|e| {
-        io::Error::new(e.kind(), format!("connect to backend {} failed: {e}",backend.addr))
-    })?;
-    
+    let backend_fd = TcpStream::connect_timeout(&backend.addr, Duration::from_secs(5))
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("connect to backend {} failed: {e}", backend.addr),
+            )
+        })?; 
+
 
     let client_addr = client.peer_addr()?;
     let backend_addr = backend_fd.peer_addr()?;
