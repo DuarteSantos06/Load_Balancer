@@ -7,6 +7,9 @@ use std::sync::atomic::{ AtomicUsize,Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_ATTEMPTS: usize = 5;
+
 
 struct Backend {
     addr: SocketAddr,
@@ -51,7 +54,7 @@ fn parse_algorithm() -> Algorithm {
 fn main() -> std::io::Result<()>{
     let algorithm = parse_algorithm();
     let backends: Arc<Vec<Backend>> = Arc::new(vec![
-        Backend::new("10.255.255.1:9003"),
+        Backend::new("127.0.0.1:9001"),
         Backend::new("127.0.0.1:9002"),
         Backend::new("127.0.0.1:9003"),
     ]);
@@ -69,30 +72,56 @@ fn main() -> std::io::Result<()>{
         };
         index = match algorithm {
             Algorithm::RoundRobin => get_index_round_robin(index, backends.len()),
-            Algorithm::LeastConnections => get_index_least_connections(&backends),
+            Algorithm::LeastConnections => get_index_least_connections(&backends, None),
         };
         backends[index].active_conns.fetch_add(1, Ordering::Relaxed);
         let backends = Arc::clone(&backends);
         thread::spawn(move || {
-            if let Err(e) = handle(client,&backends[index]){
-                eprintln!("client {peer}: {e}");
+            match connect_with_failover(&backends, algorithm, index) {
+                Ok((used_index, backend_fd)) => {
+                    if let Err(e) = proxy(client, backend_fd) {
+                        eprintln!("client {peer}: {e}");
+                    }
+                    backends[used_index].active_conns.fetch_sub(1, Ordering::Relaxed);
+                }
+                Err(e) => eprintln!("client {peer}: {e}"),
             }
-            backends[index].active_conns.fetch_sub(1, Ordering::Relaxed);
         });
     }
     Ok(())
 }
 
-fn handle(client: TcpStream,backend:&Backend) -> io::Result<()> {
-    let backend_fd = TcpStream::connect_timeout(&backend.addr, Duration::from_secs(5))
-        .map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!("connect to backend {} failed: {e}", backend.addr),
-            )
-        })?; 
+/// Retries with the chosen algorithm, never on the backend that just failed.
+fn connect_with_failover(backends: &[Backend], algorithm: Algorithm, chosen: usize) -> io::Result<(usize, TcpStream)> {
+    let mut index = chosen;
+    let mut errors = Vec::new();
 
+    for attempt in 1..=MAX_ATTEMPTS {
+        let backend = &backends[index];
+        match TcpStream::connect_timeout(&backend.addr, CONNECT_TIMEOUT) {
+            Ok(stream) => return Ok((index, stream)),
+            Err(e) => {
+                backend.active_conns.fetch_sub(1, Ordering::Relaxed);
+                eprintln!("connect to backend {} failed: {e} (attempt {attempt}/{MAX_ATTEMPTS})", backend.addr);
+                errors.push(format!("{}: {e}", backend.addr));
+            }
+        }
+        if attempt == MAX_ATTEMPTS || backends.len() < 2 {
+            break;
+        }
+        index = match algorithm {
+            Algorithm::RoundRobin => get_index_round_robin(index, backends.len()),
+            Algorithm::LeastConnections => get_index_least_connections(backends, Some(index)),
+        };
+        backends[index].active_conns.fetch_add(1, Ordering::Relaxed);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::ConnectionRefused,
+        format!("gave up after {} attempts ({})", errors.len(), errors.join("; ")),
+    ))
+}
 
+fn proxy(client: TcpStream, backend_fd: TcpStream) -> io::Result<()> {
     let client_addr = client.peer_addr()?;
     let backend_addr = backend_fd.peer_addr()?;
 
@@ -140,11 +169,14 @@ fn is_disconnect(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe)
 }
 
-fn get_index_least_connections(backends: &Arc<Vec<Backend>> ) -> usize {
+fn get_index_least_connections(backends: &[Backend], skip: Option<usize>) -> usize {
     let mut index = 0;
     let mut min_conns = usize::MAX;
 
     for (i, backend) in backends.iter().enumerate() {
+        if Some(i) == skip {
+            continue;
+        }
         let conns = backend.active_conns.load(Ordering::Relaxed); // this reads the value of active_conns atomically
                                                             
         if conns < min_conns {

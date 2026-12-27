@@ -9,6 +9,8 @@ Layer 4 proxy using only the standard library:
 - accepts connections on `0.0.0.0:8080`
 - forwards each connection to one of **three hardcoded backends** (`127.0.0.1:9001`, `:9002`, `:9003`)
 - picks the backend with **round robin** or **least connections**, chosen at startup with `--algo`
+- gives up on a backend that does not accept within **5 seconds** (`connect_timeout`)
+- if connecting to a backend fails, picks another with the same algorithm (up to 5 attempts, never the one that just failed)
 - one thread per client, copying both directions concurrently
 
 ```
@@ -60,11 +62,17 @@ The script builds the project, starts three test backends and the load balancer 
 
 It exits with code 0 if every test passes and 1 otherwise.
 
+```sh
+./scripts/test_timeout.sh
+```
+
+Tests the connect timeout and failover: a request sent to an unresponsive backend waits ~5s, then succeeds on another backend.
+
 ## Known limitations
 
 - Relaying the response only finishes when the backend closes the connection. This works with Python's `http.server`, but blocks with backends that keep connections alive.
 - The backend list is hardcoded.
-- No health checks: if a backend is down, requests sent to it fail.
+- No health checks: a dead backend keeps getting picked, adding up to 5s per request.
 
 ## Roadmap
 
@@ -83,8 +91,8 @@ Each item is meant to be one small commit.
 - [x] Least-connections policy
 
 ### Phase 3: failure handling
-- [ ] Timeout on `connect`
-- [ ] Retry on another backend if the connection fails
+- [x] Timeout on `connect`
+- [x] Retry on another backend if the connection fails
 - [ ] Periodic background health checks
 - [ ] Remove and restore backends from rotation based on health
 
