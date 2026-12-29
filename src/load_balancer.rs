@@ -1,5 +1,5 @@
 use std::net::{TcpListener, TcpStream, SocketAddr};
-use std::io::{copy};
+use std::io::{Read, Write};
 use std::thread;
 use std::net::Shutdown;
 use std::io;
@@ -9,6 +9,7 @@ use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ATTEMPTS: usize = 5;
+const BUF_SIZE: usize = 8 * 1024;
 
 
 struct Backend {
@@ -129,7 +130,7 @@ fn proxy(client: TcpStream, backend_fd: TcpStream) -> io::Result<()> {
     let mut client_read = client.try_clone()?;
     let mut backend_write = backend_fd.try_clone()?;
     let client_to_backend = thread::spawn(move || {
-        let result = copy(&mut client_read, &mut backend_write);
+        let result = copy_stream(&mut client_read, &mut backend_write);
         finish(&result, &client_read, &backend_write);
         log("[up]  ", client_addr, backend_addr, &result);
     });
@@ -137,7 +138,7 @@ fn proxy(client: TcpStream, backend_fd: TcpStream) -> io::Result<()> {
     // Backend -> client
     let mut backend_read = backend_fd;
     let mut client_write = client;
-    let result = copy(&mut backend_read, &mut client_write);
+    let result = copy_stream(&mut backend_read, &mut client_write);
     finish(&result, &backend_read, &client_write);
     log("[down]", backend_addr, client_addr, &result);
 
@@ -145,6 +146,22 @@ fn proxy(client: TcpStream, backend_fd: TcpStream) -> io::Result<()> {
 
     client_to_backend.join().expect("upstream thread panicked");
     Ok(())
+}
+
+/// Like `io::copy`: relays bytes until EOF and returns the total.
+fn copy_stream(reader: &mut impl Read, writer: &mut impl Write) -> io::Result<u64> {
+    let mut buf = [0u8; BUF_SIZE];
+    let mut total = 0;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        writer.write_all(&buf[..n])?;
+        total += n as u64;
+    }
 }
 
 fn finish(result: &io::Result<u64>, from: &TcpStream, to: &TcpStream) {
