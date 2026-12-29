@@ -12,12 +12,20 @@ Layer 4 proxy using only the standard library:
 - gives up on a backend that does not accept within **5 seconds** (`connect_timeout`)
 - if connecting to a backend fails, picks another with the same algorithm (up to 5 attempts, never the one that just failed)
 - one thread per client, copying both directions concurrently
+- closes a connection after **5 seconds** without progress in either direction (`IDLE_TIMEOUT`, a lab value; 30–120s is realistic)
 
 ```
                                ┌──▶ backend :9001
 client ──▶ load_balancer :8080 ├──▶ backend :9002
                                └──▶ backend :9003
 ```
+
+| File | Contents |
+|---|---|
+| `src/load_balancer.rs` | startup, backend selection, failover, relaying |
+| `src/chunk.rs` | reads and writes that check for idleness every second |
+| `src/activity.rs` | last-activity clock shared by both directions |
+| `src/helpers.rs` | connection shutdown and logging |
 
 ## Running
 
@@ -68,9 +76,17 @@ It exits with code 0 if every test passes and 1 otherwise.
 
 Tests the connect timeout and failover: a request sent to an unresponsive backend waits ~5s, then succeeds on another backend.
 
+```sh
+./scripts/stalled_client.py /big.bin
+```
+
+Requests a file through a running load balancer and never reads it, to test the idle timeout on writes. The file must be several MB and in the folder the backends serve. The load balancer should log `closed: idle for 5s (write stalled)`; on macOS this usually takes about 11s, because the kernel still accepts a few KB after the client stalls.
+
 ## Known limitations
 
-- Relaying the response only finishes when the backend closes the connection. This works with Python's `http.server`, but blocks with backends that keep connections alive.
+- Relaying only finishes when a side closes the connection, so keep-alive connections stay open until the idle timeout.
+- A backend that takes over 5s to start responding is cut as idle, and so are some very slow readers.
+- A client that keeps trickling data (e.g. sending 1 byte/s) is never idle, so it can hold a connection open.
 - The backend list is hardcoded.
 - No health checks: a dead backend keeps getting picked, adding up to 5s per request.
 
@@ -93,6 +109,7 @@ Each item is meant to be one small commit.
 ### Phase 3: failure handling
 - [x] Timeout on `connect`
 - [x] Retry on another backend if the connection fails
+- [x] Idle timeout, including stalled writes
 - [ ] Periodic background health checks
 - [ ] Remove and restore backends from rotation based on health
 

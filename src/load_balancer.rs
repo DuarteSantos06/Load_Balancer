@@ -1,7 +1,13 @@
+mod activity;
+mod chunk;
+mod helpers;
+
+use activity::Activity;
+use chunk::{read_chunk, write_chunk};
+use helpers::{finish, log};
 use std::net::{TcpListener, TcpStream, SocketAddr};
 use std::io::{Read, Write};
 use std::thread;
-use std::net::Shutdown;
 use std::io;
 use std::sync::atomic::{ AtomicUsize,Ordering};
 use std::sync::Arc;
@@ -10,7 +16,14 @@ use std::time::Duration;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ATTEMPTS: usize = 5;
 const BUF_SIZE: usize = 8 * 1024;
+const TICK: Duration = Duration::from_secs(1); // how often a blocked read or write checks for idleness
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5); // lab value; 30-120s is realistic
 
+#[derive(Debug, Clone, Copy)]
+enum Algorithm {
+    RoundRobin,
+    LeastConnections,
+}
 
 struct Backend {
     addr: SocketAddr,
@@ -27,12 +40,6 @@ impl Backend {
             active_conns: AtomicUsize::new(0),
         }
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Algorithm {
-    RoundRobin,
-    LeastConnections,
 }
 
 /// Reads `--algo rb|lc` from the command line. Defaults to least connections.
@@ -126,11 +133,20 @@ fn proxy(client: TcpStream, backend_fd: TcpStream) -> io::Result<()> {
     let client_addr = client.peer_addr()?;
     let backend_addr = backend_fd.peer_addr()?;
 
+    let activity = Arc::new(Activity::new());
+
+    // Set on the socket, so it also applies to the clones below
+    client.set_read_timeout(Some(TICK))?;
+    client.set_write_timeout(Some(TICK))?;
+    backend_fd.set_read_timeout(Some(TICK))?;
+    backend_fd.set_write_timeout(Some(TICK))?;
+
     // Client -> backend
     let mut client_read = client.try_clone()?;
     let mut backend_write = backend_fd.try_clone()?;
+    let up_activity = Arc::clone(&activity);
     let client_to_backend = thread::spawn(move || {
-        let result = copy_stream(&mut client_read, &mut backend_write);
+        let result = copy_stream(&mut client_read, &mut backend_write, &up_activity);
         finish(&result, &client_read, &backend_write);
         log("[up]  ", client_addr, backend_addr, &result);
     });
@@ -138,52 +154,29 @@ fn proxy(client: TcpStream, backend_fd: TcpStream) -> io::Result<()> {
     // Backend -> client
     let mut backend_read = backend_fd;
     let mut client_write = client;
-    let result = copy_stream(&mut backend_read, &mut client_write);
+    let result = copy_stream(&mut backend_read, &mut client_write, &activity);
     finish(&result, &backend_read, &client_write);
     log("[down]", backend_addr, client_addr, &result);
 
     
 
     client_to_backend.join().expect("upstream thread panicked");
+    println!("[last]  {client_addr}: last activity at {:?}, idle for {:?}", activity.last(), activity.idle_for());
     Ok(())
 }
 
-/// Like `io::copy`: relays bytes until EOF and returns the total.
-fn copy_stream(reader: &mut impl Read, writer: &mut impl Write) -> io::Result<u64> {
+/// Like `io::copy`, but touches `activity` on every write and fails once the connection is idle.
+fn copy_stream(reader: &mut impl Read, writer: &mut impl Write, activity: &Activity) -> io::Result<u64> {
     let mut buf = [0u8; BUF_SIZE];
     let mut total = 0;
     loop {
-        let n = match reader.read(&mut buf) {
-            Ok(0) => return Ok(total),
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        writer.write_all(&buf[..n])?;
+        let n = read_chunk(reader, &mut buf, activity)?;
+        if n == 0 {
+            return Ok(total);
+        }
+        write_chunk(writer, &buf[..n], activity)?;
         total += n as u64;
     }
-}
-
-fn finish(result: &io::Result<u64>, from: &TcpStream, to: &TcpStream) {
-    match result {
-        Ok(_) => { let _ = to.shutdown(Shutdown::Write); }
-        Err(_) => {
-            let _ = from.shutdown(Shutdown::Both);
-            let _ = to.shutdown(Shutdown::Both);
-        }
-    }
-}
-
-fn log(dir: &str, from: SocketAddr, to: SocketAddr, result: &io::Result<u64>) {
-    match result {
-        Ok(n) => println!("{dir} {from} → {to}: {n} bytes"),
-        Err(e) if is_disconnect(e) => println!("{dir} {from} → {to}: closed early ({e})"),
-        Err(e) => eprintln!("{dir} {from} → {to}: error ({e})"),
-    }
-}
-
-fn is_disconnect(e: &io::Error) -> bool {
-    matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe)
 }
 
 fn get_index_least_connections(backends: &[Backend], skip: Option<usize>) -> usize {
