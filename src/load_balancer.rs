@@ -25,6 +25,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(5); // lab value; 30-120s is 
 // under (`ulimit -n` - 5) / 4: 5 = stdio + listener + the client being rejected.
 // 60 fits macOS's default limit of 256; for `ulimit -n 200` use 48.
 const DEFAULT_MAX_CONNS: usize = 60;
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy)]
 enum Algorithm {
@@ -101,7 +102,13 @@ fn main() -> std::io::Result<()>{
     for client in socket.incoming() {
         let client = match client {
             Ok(c) => c,
-            Err(e) => { eprintln!("accept failed: {e}"); continue; }
+            Err(e) => {
+                // Out of fds (EMFILE), Linux keeps the client queued, so accept fails
+                // again at once: wait for a connection to close instead of spinning
+                stats.count_accept_error(&e);
+                thread::sleep(ACCEPT_BACKOFF);
+                continue;
+            }
         };
         let Some(slot) = Slot::acquire(&active, max_conns) else {
             drop(client);

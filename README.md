@@ -116,6 +116,7 @@ Each item is meant to be one small commit.
 - [x] Retry on another backend if the connection fails
 - [x] Idle timeout, including stalled writes
 - [x] Global connection cap
+- [x] Back off when `accept` fails (e.g. out of file descriptors)
 - [ ] Per-IP connection cap
 - [ ] Periodic background health checks
 - [ ] Remove and restore backends from rotation based on health
