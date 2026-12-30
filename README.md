@@ -13,6 +13,7 @@ Layer 4 proxy using only the standard library:
 - if connecting to a backend fails, picks another with the same algorithm (up to 5 attempts, never the one that just failed)
 - one thread per client, copying both directions concurrently
 - closes a connection after **5 seconds** without progress in either direction (`IDLE_TIMEOUT`, a lab value; 30–120s is realistic)
+- accepts at most `--max-conns` connections at once (default 60); extra ones are closed immediately
 
 ```
                                ┌──▶ backend :9001
@@ -25,6 +26,7 @@ client ──▶ load_balancer :8080 ├──▶ backend :9002
 | `src/load_balancer.rs` | startup, backend selection, failover, relaying |
 | `src/chunk.rs` | reads and writes that check for idleness every second |
 | `src/activity.rs` | last-activity clock shared by both directions |
+| `src/limits.rs` | connection cap and rate-limited logging |
 | `src/helpers.rs` | connection shutdown and logging |
 
 ## Running
@@ -46,6 +48,8 @@ cargo run                # no flag: least connections
 ```
 
 The `--` separates cargo's arguments from the program's. Any other value for `--algo` prints an error and exits with code 1.
+
+Each connection uses 4 file descriptors, so keep `--max-conns` under `(ulimit -n - 5) / 4` (e.g. 48 for `ulimit -n 200`).
 
 Then send requests:
 
@@ -87,6 +91,7 @@ Requests a file through a running load balancer and never reads it, to test the 
 - Relaying only finishes when a side closes the connection, so keep-alive connections stay open until the idle timeout.
 - A backend that takes over 5s to start responding is cut as idle, and so are some very slow readers.
 - A client that keeps trickling data (e.g. sending 1 byte/s) is never idle, so it can hold a connection open.
+- The connection cap is global: one client can take every slot.
 - The backend list is hardcoded.
 - No health checks: a dead backend keeps getting picked, adding up to 5s per request.
 
@@ -110,6 +115,8 @@ Each item is meant to be one small commit.
 - [x] Timeout on `connect`
 - [x] Retry on another backend if the connection fails
 - [x] Idle timeout, including stalled writes
+- [x] Global connection cap
+- [ ] Per-IP connection cap
 - [ ] Periodic background health checks
 - [ ] Remove and restore backends from rotation based on health
 

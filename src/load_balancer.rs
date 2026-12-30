@@ -1,10 +1,12 @@
 mod activity;
 mod chunk;
 mod helpers;
+mod limits;
 
 use activity::Activity;
 use chunk::{read_chunk, write_chunk};
 use helpers::{finish, log};
+use limits::{Slot, Stats};
 use std::net::{TcpListener, TcpStream, SocketAddr};
 use std::io::{Read, Write};
 use std::thread;
@@ -18,6 +20,11 @@ const MAX_ATTEMPTS: usize = 5;
 const BUF_SIZE: usize = 8 * 1024;
 const TICK: Duration = Duration::from_secs(1); // how often a blocked read or write checks for idleness
 const IDLE_TIMEOUT: Duration = Duration::from_secs(5); // lab value; 30-120s is realistic
+
+// Each connection uses 4 fds (client, backend and their clones), so keep this
+// under (`ulimit -n` - 5) / 4: 5 = stdio + listener + the client being rejected.
+// 60 fits macOS's default limit of 256; for `ulimit -n 200` use 48.
+const DEFAULT_MAX_CONNS: usize = 60;
 
 #[derive(Debug, Clone, Copy)]
 enum Algorithm {
@@ -59,20 +66,47 @@ fn parse_algorithm() -> Algorithm {
     }
 }
 
+/// Reads `--max-conns N` from the command line.
+fn parse_max_conns() -> usize {
+    let args: Vec<String> = std::env::args().collect();
+    let Some(i) = args.iter().position(|a| a == "--max-conns") else {
+        return DEFAULT_MAX_CONNS;
+    };
+    match args.get(i + 1).and_then(|v| v.parse().ok()) {
+        Some(n) if n > 0 => n,
+        _ => {
+            eprintln!("invalid value for --max-conns (use a number above 0)");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() -> std::io::Result<()>{
     let algorithm = parse_algorithm();
+    let max_conns = parse_max_conns();
     let backends: Arc<Vec<Backend>> = Arc::new(vec![
         Backend::new("127.0.0.1:9001"),
         Backend::new("127.0.0.1:9002"),
         Backend::new("127.0.0.1:9003"),
     ]);
     let socket = TcpListener::bind("0.0.0.0:8080")?;
-    println!("listening on {} (algorithm: {:?})", socket.local_addr()?, algorithm);
+    println!("listening on {} (algorithm: {:?}, max conns: {max_conns})", socket.local_addr()?, algorithm);
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let stats = Arc::new(Stats::default());
+    let reporter = Arc::clone(&stats);
+    thread::spawn(move || reporter.report(max_conns));
+
     let mut index=0;
     for client in socket.incoming() {
         let client = match client {
             Ok(c) => c,
             Err(e) => { eprintln!("accept failed: {e}"); continue; }
+        };
+        let Some(slot) = Slot::acquire(&active, max_conns) else {
+            drop(client);
+            stats.count_rejection();
+            continue;
         };
         let peer = match client.peer_addr() {
             Ok(p) => p,
@@ -85,6 +119,7 @@ fn main() -> std::io::Result<()>{
         backends[index].active_conns.fetch_add(1, Ordering::Relaxed);
         let backends = Arc::clone(&backends);
         thread::spawn(move || {
+            let _slot = slot; // held until this thread ends, even on panic
             match connect_with_failover(&backends, algorithm, index) {
                 Ok((used_index, backend_fd)) => {
                     if let Err(e) = proxy(client, backend_fd) {
